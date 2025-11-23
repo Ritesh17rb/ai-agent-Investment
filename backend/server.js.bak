@@ -1,0 +1,293 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import https from "https";
+import fetch from "node-fetch";
+
+// Load env vars
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// CORS: allow local dev frontend
+app.use(
+  cors({
+    origin: (origin, cb) => cb(null, true), // allow all origins; tighten in prod
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: "5mb" }));
+
+// Always use an agent that disables TLS verification for internal SSL quirks
+const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+
+// Helper: get API key from request header or env fallback
+function getApiKey(req) {
+  const hdr = req.headers["authorization"] || req.headers["Authorization"];
+  if (hdr && hdr.trim()) return hdr.replace(/\s+/g, " ");
+  const token = process.env.LLM_FOUNDRY_TOKEN || process.env.OPENAI_API_KEY;
+  if (!token) return null;
+  // Expect a bare token; add Bearer if not present
+  if (/^Bearer\s+/i.test(token)) return token;
+  return `Bearer ${token}`;
+}
+
+// Helper: call LLM Foundry chat completions
+async function callLLM(messages, apiKey, options = {}) {
+  const body = {
+    model: "gpt-5-nano",
+    messages,
+    temperature: options.temperature ?? 1,
+  };
+  const resp = await fetch(
+    "https://llmfoundry.straive.com/openai/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: apiKey,
+      },
+      body: JSON.stringify(body),
+      agent: httpsAgent,
+    }
+  );
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`LLM request failed ${resp.status}: ${text}`);
+  }
+  const json = await resp.json();
+  const content = json?.choices?.[0]?.message?.content ?? "";
+  return content;
+}
+
+// Safe JSON parse that tries to recover JSON objects from text
+function safeJsonParse(text) {
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    // Try to extract the first {...} block
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        return JSON.parse(m[0]);
+      } catch (_) {}
+    }
+    return { raw: text };
+  }
+}
+
+// Endpoint A: Contract Intelligence
+app.post("/api/analyze", async (req, res) => {
+  try {
+    const apiKey = getApiKey(req);
+    if (!apiKey) return res.status(401).json({ error: "Missing API key" });
+
+    const { text, mode } = req.body || {};
+    if (typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Body must include non-empty 'text'" });
+    }
+    const normalizedMode = String(mode || "expense").toLowerCase();
+
+    const messages = [
+      {
+        role: "system",
+        content:
+          "You are a Contract Intelligence Analyst. Extract fee clauses and formulas from provided asset management contract text. Respond ONLY with strict JSON. Keys: mode, fee_clause, formula, portfolio_value, estimated_annual_impact, assumptions, reasoning. For the portfolio_value analyse the document and calculate. Mode is either 'expense' or 'revenue'. Compute estimated_annual_impact as a number in dollars. Keep reasoning concise.",
+      },
+      {
+        role: "user",
+        content:
+          `Mode: ${normalizedMode}\n\nContract Text:\n${text}`,
+      },
+    ];
+
+    const llmContent = await callLLM(messages, apiKey);
+    const parsed = safeJsonParse(llmContent);
+
+    // Ensure required shape
+    const result = {
+      mode: parsed.mode || normalizedMode,
+      fee_clause: parsed.fee_clause || "",
+      formula: parsed.formula || "",
+      portfolio_value: Number(parsed.portfolio_value),
+      estimated_annual_impact: Number(parsed.estimated_annual_impact) || null,
+      assumptions: Array.isArray(parsed.assumptions) ? parsed.assumptions : [],
+      reasoning: parsed.reasoning || (parsed.raw ? parsed.raw : ""),
+      raw_response: parsed.raw ? parsed.raw : undefined,
+    };
+
+    return res.json(result);
+  } catch (err) {
+    console.error("/api/analyze error", err);
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+// Utility: choose key fields for reconciliation (tries common identifiers)
+function chooseKeyFields(sample) {
+  if (!sample || typeof sample !== "object") return null;
+  const keys = Object.keys(sample);
+  const primaryCandidates = [
+    "id",
+    "security",
+    "symbol",
+    "cusip",
+    "isin",
+    "tradeId",
+    "positionId",
+  ];
+  for (const k of primaryCandidates) if (keys.includes(k)) return [k];
+  // Composite candidates
+  const compositeSets = [
+    ["account", "security", "date"],
+    ["portfolio", "security", "date"],
+    ["account", "symbol", "date"],
+  ];
+  for (const set of compositeSets) if (set.every((k) => keys.includes(k))) return set;
+  return null; // fallback to index-based match
+}
+
+function makeKey(row, keyFields, index) {
+  if (keyFields) return keyFields.map((k) => String(row[k])).join("|");
+  return `idx:${index}`; // index-based fallback
+}
+
+function numericFieldsOf(obj) {
+  return Object.entries(obj)
+    .filter(([_, v]) => typeof v === "number")
+    .map(([k]) => k);
+}
+
+// Endpoint B: Ops Reconciliation
+app.post("/api/reconcile", async (req, res) => {
+  try {
+    const apiKey = getApiKey(req);
+    if (!apiKey) return res.status(401).json({ error: "Missing API key" });
+
+    const { aborData, iborData } = req.body || {};
+    if (!Array.isArray(aborData) || !Array.isArray(iborData)) {
+      return res
+        .status(400)
+        .json({ error: "Body must include arrays 'aborData' and 'iborData'" });
+    }
+
+    const keyFields = chooseKeyFields(aborData[0] || iborData[0] || {});
+
+    // Index IBOR by key
+    const iborIndex = new Map();
+    iborData.forEach((row, i) => {
+      iborIndex.set(makeKey(row, keyFields, i), { row, i });
+    });
+
+    const breaks = [];
+
+    // Compare ABOR to IBOR
+    aborData.forEach((aRow, ai) => {
+      const key = makeKey(aRow, keyFields, ai);
+      const match = iborIndex.get(key);
+      if (!match) {
+        breaks.push({
+          key,
+          type: "missing_in_ibor",
+          fields: [],
+          diffAmount: null,
+          aborRow: aRow,
+          iborRow: null,
+        });
+        return;
+      }
+      const bRow = match.row;
+      const aNums = numericFieldsOf(aRow);
+      const bNums = numericFieldsOf(bRow);
+      const commonNumeric = aNums.filter((k) => bNums.includes(k));
+
+      const fieldDiffs = [];
+      let diffAmount = 0;
+      commonNumeric.forEach((k) => {
+        const aVal = aRow[k];
+        const bVal = bRow[k];
+        const diff = Number(aVal) - Number(bVal);
+        if (diff !== 0) {
+          fieldDiffs.push({ field: k, abor: aVal, ibor: bVal, diff });
+        }
+        // Prefer a canonical amount field; otherwise sum absolute diffs
+        if (k.toLowerCase().includes("amount") || k.toLowerCase() === "nav") {
+          diffAmount = Math.abs(diff);
+        }
+      });
+      if (!diffAmount && fieldDiffs.length) {
+        diffAmount = fieldDiffs.reduce((s, d) => s + Math.abs(d.diff), 0);
+      }
+
+      if (fieldDiffs.length) {
+        breaks.push({
+          key,
+          type: "mismatch",
+          fields: fieldDiffs,
+          diffAmount,
+          aborRow: aRow,
+          iborRow: bRow,
+        });
+      }
+    });
+
+    // IBOR rows missing in ABOR
+    iborData.forEach((bRow, bi) => {
+      const key = makeKey(bRow, keyFields, bi);
+      const present = aborData.some((aRow, ai) => makeKey(aRow, keyFields, ai) === key);
+      if (!present) {
+        breaks.push({
+          key,
+          type: "missing_in_abor",
+          fields: [],
+          diffAmount: null,
+          aborRow: null,
+          iborRow: bRow,
+        });
+      }
+    });
+
+    // If no breaks, short-circuit
+    if (breaks.length === 0) {
+      return res.json({ breaks: [], diagnosis_model: "gpt-5-nano" });
+    }
+
+    // Diagnose each break with LLM
+    const diagnosed = [];
+    for (const br of breaks) {
+      const messages = [
+        {
+          role: "system",
+          content:
+            "You are an Ops Reconciliation Analyst. Diagnose ABOR vs IBOR breaks. Return ONLY JSON with keys: diagnosis, confidence (0-1), explanation. Keep explanation to <=2 sentences. Use typical causes: accrual timing, wire fee, corporate action, withheld tax, FX rounding, stale price, missing booking.",
+        },
+        {
+          role: "user",
+          content:
+            `Break Type: ${br.type}\nKey: ${br.key}\nDiff Amount: ${br.diffAmount}\nField Diffs: ${JSON.stringify(br.fields)}\nABOR Row: ${JSON.stringify(br.aborRow)}\nIBOR Row: ${JSON.stringify(br.iborRow)}`,
+        },
+      ];
+      try {
+        const llmContent = await callLLM(messages, apiKey, { temperature: 1 });
+        const parsed = safeJsonParse(llmContent);
+        diagnosed.push({ ...br, ai: parsed });
+      } catch (e) {
+        diagnosed.push({ ...br, ai: { error: String(e.message || e) } });
+      }
+    }
+
+    return res.json({ breaks: diagnosed, diagnosis_model: "gpt-5-nano" });
+  } catch (err) {
+    console.error("/api/reconcile error", err);
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true });
+});
+
+app.listen(PORT, () => {
+  console.log(`Backend listening on http://localhost:${PORT}`);
+});
